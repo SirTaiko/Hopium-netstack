@@ -43,6 +43,18 @@ impl Peer {
         }
     }
 
+    fn with_memory(v6: bool, memory: usize) -> Self {
+        let mut p = Self::new(v6);
+        p.tcp = Stack::new(
+            Limits {
+                memory,
+                ..Limits::default()
+            },
+            p.now,
+        );
+        p
+    }
+
     fn packet(&self, flags: u8, data: &[u8], options: &[u8]) -> Vec<u8> {
         let mut h = vec![0; 20];
         h[..2].copy_from_slice(&self.key.app.port().to_be_bytes());
@@ -553,8 +565,7 @@ async fn abort_releases_memory_and_stale_notifications_do_not_touch_reused_tuple
 
 #[tokio::test]
 async fn byte_budget_limits_an_out_of_order_gap_and_unblocks_reader() {
-    let mut p = Peer::new(false);
-    p.tcp.budget = Arc::new(AtomicUsize::new(4096));
+    let mut p = Peer::with_memory(false, 4096);
     p.connect();
     p.seq = p.seq.wrapping_add(5000);
     p.send(ACK, b"gap");
@@ -721,7 +732,7 @@ async fn mtu_reduction_repairs_the_entire_unacknowledged_flight() {
 fn closing_a_gap_can_release_bytes_beyond_the_scaled_window_edge() {
     let mut p = Peer::new(false);
     let mut r = Receive::new(0, 4);
-    let mut b = Buffers::new(32, 32, p.tcp.budget.clone());
+    let mut b = Buffers::new(32, 32, p.tcp.budget.clone(), p.tcp.settings.memory);
     assert_eq!(r.advertise(&mut b), 2);
     for (seq, data) in [(17, &[3; 15][..]), (0, &[1; 1][..]), (1, &[2; 16][..])] {
         p.seq = seq;
@@ -744,7 +755,7 @@ fn closing_a_gap_can_release_bytes_beyond_the_scaled_window_edge() {
 #[test]
 fn ring_preserves_unconfirmed_bytes_on_wrap_growth_and_release() {
     let budget = Arc::new(AtomicUsize::new(16384));
-    let mut b = Buffers::new(16384, 16384, budget.clone());
+    let mut b = Buffers::new(16384, 16384, budget.clone(), 16384);
     b.tx.reserve(512).unwrap();
     b.tx.append(&[1; 500]);
     b.tx.discard(456);
@@ -921,7 +932,7 @@ fn directional_limits_are_independent_of_receive_window_scaling() {
     assert_eq!(s.settings.tx_limit, s.settings.rx_limit);
     for stack in [c, s] {
         let cfg = stack.settings;
-        let mut b = Buffers::new(cfg.rx_limit, cfg.tx_limit, stack.budget.clone());
+        let mut b = Buffers::new(cfg.rx_limit, cfg.tx_limit, stack.budget.clone(), cfg.memory);
         b.tx.reserve(cfg.tx_limit).unwrap();
         b.tx.append(&vec![1; cfg.tx_limit]);
         let mut rx = Receive::new(0, cfg.scale);
@@ -935,7 +946,7 @@ fn quic_upload_preserves_gaps_fin_and_window_after_short_writes() {
     let mut p = Peer::new(false);
     let mut receive = Receive::new(0, 0);
     let budget = Arc::new(AtomicUsize::new(65536));
-    let mut b = Buffers::new(32768, 32768, budget.clone());
+    let mut b = Buffers::new(32768, 32768, budget.clone(), 65536);
     b.upload = Some(Box::new(upload::Upload::new(budget.clone())));
     let mut segment = |b: &mut Buffers, r: &mut Receive, seq: u32, flags: u8, data: &[u8]| {
         p.seq = seq;
@@ -978,7 +989,7 @@ fn quic_upload_preserves_gaps_fin_and_window_after_short_writes() {
 #[test]
 fn pressure_quic_blocks_do_not_pin_the_empty_receive_ring() {
     let budget = Arc::new(AtomicUsize::new(65536));
-    let mut b = Buffers::new(65536, 65536, budget.clone());
+    let mut b = Buffers::new(65536, 65536, budget.clone(), 65536);
     // Data arrived before the relay selected QUIC. The ring is empty
     // again but still holds its high water mark.
     b.rx.reserve(32768).unwrap();
@@ -993,14 +1004,25 @@ fn pressure_quic_blocks_do_not_pin_the_empty_receive_ring() {
 }
 
 #[tokio::test]
+async fn borrowed_pressure_reopens_window_and_preserves_fin() {
+    pressure_reopens_window_and_preserves_fin(false).await;
+}
+
+#[tokio::test]
 async fn pressure_quic_receive_closes_and_reopens_the_window_without_acking_a_gap() {
+    pressure_reopens_window_and_preserves_fin(true).await;
+}
+
+async fn pressure_reopens_window_and_preserves_fin(owned: bool) {
     for gap in [0, 7] {
-        let mut p = Peer::new(gap != 0);
-        p.tcp.budget = Arc::new(AtomicUsize::new(512));
+        let mut p = Peer::with_memory(gap != 0, 512);
         p.connect();
         let mut stream = p.stream.take().unwrap();
-        stream.buffers.lock().unwrap().upload =
-            Some(Box::new(upload::Upload::new(p.tcp.budget.clone())));
+        assert!(stream.buffers.lock().unwrap().upload.is_none());
+        if owned {
+            stream.buffers.lock().unwrap().upload =
+                Some(Box::new(upload::Upload::new(p.tcp.budget.clone())));
+        }
         p.send(ACK, &[1; 480]);
         let next = p.seq.wrapping_add(480);
         assert_eq!(wire::u32be(&p.take()[8..]), next);
@@ -1033,14 +1055,24 @@ async fn pressure_quic_receive_closes_and_reopens_the_window_without_acking_a_ga
 
 #[tokio::test]
 async fn pressure_empty_quic_stream_can_retry_when_a_neighbor_releases_space() {
-    let mut p = Peer::new(false);
-    p.tcp.budget = Arc::new(AtomicUsize::new(2048));
+    empty_stream_retry(true).await;
+}
+
+#[tokio::test]
+async fn borrowed_empty_stream_retries_when_a_neighbor_releases_space() {
+    empty_stream_retry(false).await;
+}
+
+async fn empty_stream_retry(owned: bool) {
+    let mut p = Peer::with_memory(false, 2048);
     p.connect();
-    let mut other = Buffers::new(2048, 2048, p.tcp.budget.clone());
+    let mut other = Buffers::new(2048, 2048, p.tcp.budget.clone(), 2048);
     other.tx.reserve(2048).unwrap();
     let mut stream = p.stream.take().unwrap();
-    stream.buffers.lock().unwrap().upload =
-        Some(Box::new(upload::Upload::new(p.tcp.budget.clone())));
+    if owned {
+        stream.buffers.lock().unwrap().upload =
+            Some(Box::new(upload::Upload::new(p.tcp.budget.clone())));
+    }
     p.send(ACK, &[5; 1400]);
     let ack = p.take();
     assert_eq!(ack[13], ACK);
@@ -1062,7 +1094,7 @@ fn pressure_partial_quic_write_preserves_the_unacknowledged_segment_and_fin() {
     let mut rx = Receive::new(0, 0);
     let bytes = 16 * 1024;
     let budget = Arc::new(AtomicUsize::new(bytes));
-    let mut b = Buffers::new(65535, 65535, budget.clone());
+    let mut b = Buffers::new(65535, 65535, budget.clone(), bytes);
     b.upload = Some(Box::new(upload::Upload::new(budget.clone())));
     let mut receive = |rx: &mut Receive, b: &mut Buffers, flags: u8, data: &[u8]| {
         peer.seq = rx.next;
@@ -1132,7 +1164,7 @@ async fn pressure_bulk_download_leaves_space_for_a_new_request_and_its_response(
     p.tcp.budget.fetch_sub(others, Ordering::Relaxed);
     assert!(futures_util::poll!(std::pin::pin!(bulk.write(&[9]))).is_pending());
     {
-        let mut small = Buffers::new(8192, 8192, p.tcp.budget.clone());
+        let mut small = Buffers::new(8192, 8192, p.tcp.budget.clone(), total);
         small.append_rx(b"GET").unwrap();
         small.tx.reserve(8192).unwrap();
         small.tx.append(b"ok");
@@ -1204,4 +1236,244 @@ async fn pressure_download_waits_for_ack_instead_of_reading_into_an_empty_slice(
     assert!(fin && complete);
     assert_eq!(got, expected);
     assert_eq!(p.tcp.budget.load(Ordering::Relaxed), 8192);
+}
+
+#[tokio::test]
+async fn borrowed_gap_can_fit_after_other_queues_release_the_budget() {
+    // At accept time the other flow owns the entire device budget.
+    let mut p = Peer::with_memory(true, 2048);
+    let mut other = Buffers::new(2048, 2048, p.tcp.budget.clone(), 2048);
+    other.tx.reserve(2048).unwrap();
+    p.connect();
+    let mut stream = p.stream.take().unwrap();
+    let first = p.seq;
+    p.seq = first.wrapping_add(1250);
+    for _ in 0..2 {
+        p.send(ACK | FIN, &[8; 100]);
+        let ack = p.take();
+        assert_eq!(ack[13], ACK);
+        assert_eq!(wire::u32be(&ack[8..]), first);
+        assert_ne!(ip::u16be(&ack[14..]), 0);
+        assert_eq!(
+            stream.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        p.idle();
+    }
+    drop(other);
+    p.send(ACK | FIN, &[8; 100]);
+    assert_eq!(wire::u32be(&p.take()[8..]), first);
+    p.seq = first;
+    p.send(ACK, &[7; 1250]);
+    assert_eq!(wire::u32be(&p.take()[8..]), first.wrapping_add(1351));
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, [&[7; 1250][..], &[8; 100]].concat());
+    assert_eq!(p.tcp.budget.load(Ordering::Relaxed), 2048);
+}
+
+#[test]
+fn an_impossible_segment_still_fails_with_a_non_power_of_two_budget() {
+    let mut p = Peer::with_memory(false, 1500);
+    p.connect();
+    // The ring must round the allocation up to 2048.
+    p.send(ACK, &[9; 1200]);
+    assert_eq!(p.take()[13], RST);
+    assert_eq!(
+        p.stream
+            .as_mut()
+            .unwrap()
+            .try_read(&mut [0])
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::OutOfMemory
+    );
+    assert_eq!(p.tcp.budget.load(Ordering::Relaxed), 1500);
+}
+
+#[tokio::test]
+async fn late_segments_after_pressure_never_reset_an_owned_stream() {
+    let mut p = Peer::with_memory(false, 4096);
+    p.connect();
+    let mut stream = p.stream.take().unwrap();
+    stream.buffers.lock().unwrap().upload =
+        Some(Box::new(upload::Upload::new(p.tcp.budget.clone())));
+    p.send(ACK, &[1; 3500]);
+    let next = p.seq.wrapping_add(3500);
+    assert_eq!(wire::u32be(&p.take()[8..]), next);
+    p.seq = next;
+    p.send(ACK, &[2; 800]);
+    assert_eq!(ip::u16be(&p.take()[14..]), 0);
+    let mut buf = vec![0; 3500];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(buf, [1; 3500]);
+    assert_ne!(ip::u16be(&p.take()[14..]), 0);
+
+    // Data in flight under the previous window can arrive after it reopened.
+    // The sender can still fill this hole in order as the relay drains.
+    p.seq = next.wrapping_add(5000);
+    p.send(ACK, &[4; 1200]);
+    let ack = p.take();
+    assert_eq!(ack[13], ACK);
+    assert_eq!(wire::u32be(&ack[8..]), next);
+    p.seq = next;
+    for done in [0u32, 3000] {
+        let mut segment = [3; 3000];
+        if done != 0 {
+            segment[2000..].fill(4);
+        }
+        p.send(ACK, &segment);
+        assert_eq!(wire::u32be(&p.take()[8..]), next.wrapping_add(done + 3000));
+        stream.read_exact(&mut buf[..3000]).await.unwrap();
+        assert_eq!(buf[..3000], segment);
+        p.seq = p.seq.wrapping_add(3000);
+    }
+    p.send(ACK | FIN, &[4; 200]);
+    assert_eq!(wire::u32be(&p.take()[8..]), next.wrapping_add(6201));
+    let mut end = Vec::new();
+    stream.read_to_end(&mut end).await.unwrap();
+    assert_eq!(end, [4; 200]);
+    assert_eq!(p.tcp.budget.load(Ordering::Relaxed), 4096);
+}
+
+#[tokio::test]
+async fn late_gso_after_borrowed_pressure_stays_outside_the_retry_window() {
+    let mut p = Peer::with_memory(false, 4096);
+    p.connect();
+    let mut stream = p.stream.take().unwrap();
+    p.send(ACK, &[1; 3500]);
+    let next = p.seq.wrapping_add(3500);
+    assert_eq!(wire::u32be(&p.take()[8..]), next);
+    p.seq = next;
+    p.send(ACK, &[2; 800]);
+    assert_eq!(ip::u16be(&p.take()[14..]), 0);
+    let mut buf = vec![0; 3500];
+    stream.read_exact(&mut buf).await.unwrap();
+    let update = p.take();
+    assert_eq!(buf, [1; 3500]);
+    p.seq = next.wrapping_add(5000);
+    p.send(ACK, &[4; 1200]);
+    let ack = p.take();
+    assert_eq!(ack[13], ACK);
+    assert_eq!(wire::u32be(&ack[8..]), next);
+    assert_eq!(usize::from(ip::u16be(&update[14..])) << 4, 4096);
+    p.seq = next;
+    p.send(ACK | FIN, &[3; 3000]);
+    assert_eq!(wire::u32be(&p.take()[8..]), next.wrapping_add(3001));
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, [3; 3000]);
+    assert_eq!(p.tcp.budget.load(Ordering::Relaxed), 4096);
+}
+
+#[tokio::test]
+async fn pressure_limit_grows_back_after_a_neighbor_drains() {
+    let mut p = Peer::with_memory(true, 1024 * 1024);
+    let mut neighbor = Buffers::new(65536, 65536, p.tcp.budget.clone(), 1024 * 1024);
+    neighbor.tx.reserve(1024 * 1024).unwrap();
+    p.connect();
+    let mut stream = p.stream.take().unwrap();
+    p.send(ACK, &[5; 1400]);
+    let update = p.take();
+    assert_eq!(update[13], ACK);
+    assert_eq!(wire::u32be(&update[8..]), p.seq);
+    assert!(ip::u16be(&update[14..]) > 0);
+    drop(neighbor);
+    p.send(ACK, &[5; 1400]);
+    let next = p.seq.wrapping_add(1400);
+    assert_eq!(wire::u32be(&p.take()[8..]), next);
+    let mut buf = [0; 1400];
+    stream.read_exact(&mut buf).await.unwrap();
+    p.seq = next.wrapping_sub(1);
+    p.send(ACK, &[5]);
+    assert_eq!(ip::u16be(&p.take()[14..]), 32768);
+    assert_eq!(buf, [5; 1400]);
+}
+
+#[test]
+fn scaled_owned_window_uses_recoverable_capacity_after_pressure() {
+    use std::task::{Context, Poll, Waker};
+    let mut p = Peer::with_memory(false, 128 * 1024);
+    let mut neighbor = Buffers::new(65536, 65536, p.tcp.budget.clone(), 128 * 1024);
+    neighbor.tx.reserve(65536).unwrap();
+    p.connect();
+    let mut relay = p.stream.take().unwrap().into_relay(UploadMode::Owned);
+    p.send(ACK, &vec![7; 60000]);
+    p.seq = p.seq.wrapping_add(60000);
+    assert_eq!(wire::u32be(&p.take()[8..]), p.seq);
+    p.send(ACK | FIN, &[8; 8192]);
+    assert_eq!(ip::u16be(&p.take()[14..]), 0);
+    let mut drained = 0;
+    let mut cx = Context::from_waker(Waker::noop());
+    while drained < 60000 {
+        let sent = relay.poll_upload(&mut cx, |_, b| {
+            let Chunk::Owned(bytes) = b else {
+                panic!("expected owned block");
+            };
+            assert!(bytes.iter().all(|v| *v == 7));
+            Poll::Ready(Ok(std::mem::take(bytes).len()))
+        });
+        let Poll::Ready(Ok(n)) = sent else {
+            panic!("no progress");
+        };
+        assert_ne!(n, 0);
+        drained += n;
+    }
+    let ack = p.take();
+    assert_eq!(wire::u32be(&ack[8..]), p.seq);
+    assert_eq!(usize::from(ip::u16be(&ack[14..])) << 4, 65536);
+    p.send(ACK | FIN, &[8; 8192]);
+    assert_eq!(wire::u32be(&p.take()[8..]), p.seq.wrapping_add(8193));
+    let sent = relay.poll_upload(&mut cx, |_, b| {
+        let Chunk::Owned(bytes) = b else {
+            panic!("expected owned retry");
+        };
+        assert_eq!(bytes.as_ref(), &[8; 8192]);
+        Poll::Ready(Ok(std::mem::take(bytes).len()))
+    });
+    assert!(matches!(sent, Poll::Ready(Ok(8192))));
+    drop(neighbor);
+    assert_eq!(p.tcp.budget.load(Ordering::Relaxed), 128 * 1024);
+}
+#[tokio::test]
+async fn two_rejected_retries_do_not_advance_the_ack_or_consume_the_fin() {
+    // The device is temporarily full, but this request fits as soon as the
+    // other queue releases its allocation. Test the borrowed path with a
+    // non-power-of-two budget and an empty stream before the first byte.
+    for ipv6 in [false, true] {
+        let mut p = Peer::new(ipv6);
+        p.tcp = Stack::new(
+            Limits {
+                memory: 3072,
+                ..Limits::default()
+            },
+            p.now,
+        );
+        p.connect();
+        let mut stream = p.stream.take().unwrap();
+        let next = p.seq;
+        let budget = &p.tcp.budget;
+        assert_eq!(budget.fetch_sub(2048, Ordering::Relaxed), 3072);
+        for _ in 0..2 {
+            p.send(ACK | FIN, &[8; 1400]);
+            let blocked = p.take();
+            assert_eq!(blocked[13], ACK);
+            assert_eq!(wire::u32be(&blocked[8..]), next);
+            assert_ne!(ip::u16be(&blocked[14..]), 0);
+            assert_eq!(
+                stream.try_read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(p.tcp.budget.load(Ordering::Relaxed), 1024);
+        }
+        assert_eq!(p.tcp.budget.fetch_add(2048, Ordering::Relaxed), 1024);
+        p.send(ACK | FIN, &[8; 1400]);
+        let ack = p.take();
+        assert_eq!(wire::u32be(&ack[8..]), next.wrapping_add(1401));
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, vec![8; 1400]);
+        assert_eq!(stream.try_read(&mut [0]).unwrap(), 0);
+        assert_eq!(p.tcp.budget.load(Ordering::Relaxed), 3072);
+    }
 }

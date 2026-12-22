@@ -18,6 +18,7 @@ pub(super) struct Receive {
     ranges: Vec<Range<usize>>,
     fin: Option<usize>,
     draining: bool,
+    retry_limit: usize,
 }
 
 impl Receive {
@@ -29,6 +30,7 @@ impl Receive {
             ranges: Vec::new(),
             fin: None,
             draining: false,
+            retry_limit: usize::MAX,
         }
     }
 
@@ -46,7 +48,13 @@ impl Receive {
         if self.draining && b.readable != 0 {
             return 0;
         }
-        (b.rx_limit - b.readable).min(65535usize << self.scale)
+        self.limit(b)
+            .saturating_sub(b.readable)
+            .min(65535usize << self.scale)
+    }
+
+    fn limit(&self, b: &Buffers) -> usize {
+        self.retry_limit.min(b.rx_limit)
     }
 
     pub fn update_due(&self, b: &Buffers) -> bool {
@@ -56,13 +64,16 @@ impl Receive {
         // Re-open small windows promptly. With ample space an ordinary ACK
         // will advertise the freed bytes without a second wakeup.
         if self.window <= 4096 {
-            1460.min(b.rx_limit / 2)
+            1460.min(self.limit(b) / 2)
         } else {
-            (b.rx_limit / 4).min(32768)
+            (self.limit(b) / 4).min(32768)
         }
     }
     pub fn advertise(&mut self, b: &mut Buffers) -> u16 {
         self.draining &= b.readable != 0;
+        if self.retry_limit < b.rx_limit && b.readable == 0 {
+            self.retry_limit = self.retry_limit.max(b.retry_limit());
+        }
         let win = self.available(b) >> self.scale;
         self.window = win << self.scale;
         b.notify_at = if b.eof {
@@ -70,12 +81,24 @@ impl Receive {
         } else if self.draining {
             Some(0)
         } else {
-            b.rx_limit.checked_sub(self.window + self.threshold(b))
+            self.limit(b).checked_sub(self.window + self.threshold(b))
         };
         win as u16
     }
 
     fn defer(&mut self, b: &Buffers) {
+        // Do not grant the full configured window immediately after
+        // refusing a smaller allocation. A late segment from a previously
+        // advertised window must not look like a new, impossible gap.
+        // An owned stream can also absorb a whole IP packet as blocks.
+        // Preserve the unscaled window and allow that path to retry even
+        // while its blocks still account for part of the shared budget.
+        let minimum = if b.upload.is_some() {
+            65536
+        } else {
+            1usize << self.scale
+        };
+        self.retry_limit = b.retry_limit().max(minimum);
         // Do not advance RCV.NXT over the rejected segment. A nonempty
         // prefix will wake the stack once passed to the writer. With no prefix
         // there is no such wake, so allow a normal TCP retransmission.

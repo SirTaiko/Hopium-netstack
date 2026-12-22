@@ -173,6 +173,7 @@ impl Connection {
                 settings.rx_limit,
                 settings.tx_limit,
                 budget,
+                settings.memory,
             ))),
             recv: Receive::new(h.next, h.peer_scale.map_or(0, |_| settings.scale)),
             send: Send::new(h.iss.wrapping_add(1), s, h.peer_scale.unwrap_or(0), h.mss),

@@ -37,6 +37,9 @@ impl Queue {
     pub fn len(&self) -> usize {
         self.used
     }
+    fn capacity_for(size: usize) -> usize {
+        size.next_power_of_two().max(512)
+    }
     pub fn reserve(&mut self, size: usize) -> io::Result<()> {
         if self.try_grow(size, 0)? {
             return Ok(());
@@ -52,7 +55,7 @@ impl Queue {
         if size <= self.data.len() {
             return Ok(true);
         }
-        let capacity = size.next_power_of_two().max(512);
+        let capacity = Self::capacity_for(size);
         let charge = capacity - self.data.len();
         if self
             .budget
@@ -168,6 +171,8 @@ pub(super) struct Buffers {
     pub readable: usize,
     pub tx: Queue,
     pub rx_limit: usize,
+    /// Fixed device limit, independent of how much other streams currently hold.
+    memory_limit: usize,
     pub tx_limit: usize,
     pub eof: bool,
     pub shutdown: bool,
@@ -179,13 +184,14 @@ pub(super) struct Buffers {
     pub notify_at: Option<usize>,
 }
 impl Buffers {
-    pub fn new(rx_limit: usize, tx_limit: usize, budget: Budget) -> Self {
+    pub fn new(rx_limit: usize, tx_limit: usize, budget: Budget, memory_limit: usize) -> Self {
         Self {
             rx: Queue::new(budget.clone()),
             upload: None,
             tx: Queue::new(budget),
             readable: 0,
             rx_limit,
+            memory_limit,
             tx_limit,
             eof: false,
             shutdown: false,
@@ -201,12 +207,38 @@ impl Buffers {
     pub(super) fn ring_prefix(&self) -> usize {
         self.readable - self.upload.as_ref().map_or(0, |u| u.len())
     }
+    /// Reopen a pressured receive window at a size this ring can hold.
+    /// No reservation here: a racing allocation may still require a retry.
+    pub(super) fn retry_limit(&self) -> usize {
+        let bytes = self.rx.data.len() + self.rx.budget.load(Ordering::Relaxed);
+        // An empty queue needs a nonzero opportunity to retransmit even
+        // while all the memory is owned by a different connection.
+        let floor = if self.rx.data.is_empty() {
+            self.memory_limit.min(65536)
+        } else {
+            512
+        };
+        1usize << bytes.max(floor).ilog2()
+    }
+
     pub(super) fn reserve_rx(&mut self, size: usize) -> io::Result<bool> {
-        if self.upload.is_some() {
-            return self.rx.try_grow(size, 0);
+        if self.rx.try_grow(size, 0)? {
+            return Ok(true);
         }
-        self.rx.reserve(size)?;
-        Ok(true)
+        // The relay can drain the contiguous prefix and a neighbor can
+        // release its allocation. Neither can make an oversized gap fit.
+        // Leave recoverable segments unacknowledged in both upload modes.
+        // Owned uploads already tolerate missing out-of-order input:
+        // the ordered retry can bypass this ring via the block queue.
+        if self.upload.is_none()
+            && Queue::capacity_for(size - self.ring_prefix()) > self.memory_limit
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "TUN TCP receive span exceeds device budget",
+            ));
+        }
+        Ok(false)
     }
     pub(super) fn append_rx(&mut self, data: &[u8]) -> io::Result<bool> {
         // A nonempty ring may contain an older prefix or a gap. Never
@@ -578,5 +610,21 @@ impl Relay {
         }
         self.0.notify(&mut b);
         Poll::Ready(Ok(n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocation_error_refunds_credit_and_is_not_reported_as_pressure() {
+        // Vec cannot hold more than isize::MAX bytes, even with ample credit.
+        let budget = Arc::new(AtomicUsize::new(usize::MAX));
+        let mut b = Buffers::new(65535, 65535, budget.clone(), usize::MAX);
+        let err = b.reserve_rx(isize::MAX as usize + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(budget.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!(b.rx.len(), 0);
     }
 }

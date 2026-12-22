@@ -40,6 +40,7 @@ cargo run --locked --no-default-features --example echo
 - `Stream::try_read` and `try_write` report `WouldBlock` when no progress is possible. Keep the unaccepted suffix after a short write. `close_write` queues FIN after the accepted bytes. Dropping an unfinished stream schedules cancellation.
 - [`Stream::into_relay`](src/tcp/stream.rs) exposes borrowed ring slices and optional owned `Bytes` blocks. A writer must remove exactly the prefix it accepts from an owned block. A callback runs under the stream lock and must return immediately. Never await inside a callback.
 - `Limits::default()` allows 4,096 live connections, a 512 KiB queue per direction and a shared 64 MiB buffer budget. Queue capacity is charged on growth. The cap excludes metadata, host buffers and memory a transport keeps after accepting a block. Flow control, retransmissions and TIME_WAIT are local to the stack.
+- Temporary pressure on the shared budget leaves the rejected segment unacknowledged. If there is a readable prefix, both relay modes advertise a zero receive window until the application drains it. The next advertisement accounts for recoverable capacity. A borrowed ring that could never fit the requested span after draining still reports `OutOfMemory`. Allocator errors are propagated.
 - TCP supports MSS and window scaling. The passive endpoint does not negotiate SACK, timestamps, ECN or TCP Fast Open. The IP layer handles bounded fragment reassembly and validated packet-too-big reports. It does not forward arbitrary ICMP to a remote host.
 
 ## Verify
